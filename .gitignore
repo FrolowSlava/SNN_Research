@@ -1,0 +1,15 @@
+/.venv313/
+/data/
+/checkpoints/
+/backups/
+/technical/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/snn-research/
+/.vscode/
+__pycache__/
+.ipynb_checkpoints/
+*.pyc
+.env
+.env.*

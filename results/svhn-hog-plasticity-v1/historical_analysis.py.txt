@@ -1,0 +1,117 @@
+from pathlib import Path
+import sys,json,hashlib,os
+sys.path.insert(0,str(Path('src').resolve()))
+import time, itertools, statistics as st
+from collections import Counter
+import numpy as np
+from sklearn.metrics import f1_score
+from sklearn.model_selection import StratifiedKFold
+import analyze_svhn_hog as a
+p=a.load_science()
+inputs=a.prepare(p)
+d=a.analyze(p,inputs,a.SCIENCE)
+bundles=a.load_completed(a.SCIENCE,p)
+pre=a.read_json(a.RESULTS/'preflight.json')
+feat=a.read_json(Path('results/svhn-feature-diagnostics-v1/manifest.json'))
+linear=a.read_json(Path('results/svhn-feature-diagnostics-v1/analysis.json'))
+d['linear']=[r for r in linear['groups'] if r['mode']=='HOG 8×8' and r['size']==40 and r['scale']=='l1'][0]
+d['centroid']=pre['prototypes']
+d['status']=a.read_json(a.SCIENCE/'status.json')
+logs=[json.loads(s) for s in (a.SCIENCE/'events.jsonl').read_text('utf8').splitlines()]
+cnt=Counter(s['event'] for s in logs)
+assert cnt=={'start':1,'submitted':9,'verified_on_disk':9,'complete':1}
+assert len({s['session'] for s in logs})==1 and logs[0]['authorization']==a.sha(a.MANIFEST.read_bytes())
+assert Counter(s['run_id'] for s in logs if s['event']=='submitted')==Counter(bundles.keys())
+assert Counter(s['run_id'] for s in logs if s['event']=='verified_on_disk')==Counter(bundles.keys())
+d['journal']=cnt
+d['registration_sha256']=a.sha(a.MANIFEST.read_bytes())
+hold={i for b in feat['blocks'] for i in b['confirmation']['indices']}
+used={i for run in p['runs'] for part in a.PARTS for i in run[part+'_indices']}
+assert len(hold)==4500 and len(used)==1260 and not (used & hold)
+d['integrity']=dict(networks=len(bundles), train=sum(len(v[0]['train']) for v in bundles.values()),
+ validation=sum(len(v[0]['test']) for v in bundles.values()),unique=len(used),holdout=len(hold))
+assert list(d['integrity'].values())==[9,1080,2700,1260,4500]
+for k in range(0,9,3):
+ rr=p['runs'][k:k+3]
+ for part in a.PARTS:
+  assert all(r[part+'_indices']==rr[0][part+'_indices'] and r[part+'_labels']==rr[0][part+'_labels'] for r in rr)
+ b,c=[bundles[r['run_id']] for r in rr[1:]]
+ assert b[0]['initial']==c[0]['initial'] and np.array_equal(b[1],c[1])
+def avg(v):return float(np.mean(v))
+def cosine(w,c):
+ return (w@c.T / np.maximum(np.linalg.norm(w,axis=1)[:,None]*np.linalg.norm(c,axis=1),1e-300))
+def cv(x,y,classes):
+ pred=np.empty_like(y)
+ for train,test in StratifiedKFold(5,shuffle=True,random_state=2026).split(x,y):
+  c=np.stack([x[train][y[train]==k].mean(0) for k in classes])
+  pred[test]=np.array(classes)[np.linalg.norm(x[test,None,:]-c,axis=2).argmin(1)]
+ return a.diag.quality(y,pred,classes)
+def norm_stats(z):
+ err=np.abs([i['error'] for i in z])
+ scale=[i['scale'] for i in z if i['scale'] is not None]
+ return dict(n=len(z),feasible=sum(i['feasible'] for i in z),err_max=float(err.max()),
+ err_mean=avg(err),scale_n=len(scale),scale=np.quantile(scale,[0,.05,.5,.95,1]).tolist(),
+ saturated=avg([i['saturated'] for i in z]),changed=sum(i['changed'] for i in z),
+ zeros=sum(324-i['support'] for i in z))
+all_norm=[]
+for plan,r in zip(p['runs'],d['rows'],strict=True):
+ key=plan['run_id']; record,w,t=bundles[key]; r['id']=key
+ (x,y),(v,l)=[inputs[key][part] for part in a.PARTS]
+ classes=r['classes']; pos=np.array([classes.index(int(s)) for s in l])
+ neuron=np.array([z['stimulus']['e_counts'] for z in record['test']])
+ grp=neuron.reshape(-1,3,10).sum(2)
+ winner=(grp==grp.max(1)[:,None]).sum(1)==1
+ r['strict_accuracy']=float((grp.argmax(1)[winner]==pos[winner]).mean()) if winner.any() else None
+ r['winner_n']=int(winner.sum())
+ r['prediction_counts']=np.array(r['cm']).sum(0).tolist()
+ r['cv_neuron']=cv(neuron,l,classes)
+ r['cv_group']=cv(grp,l,classes)
+ pp=np.array(classes)
+ r['direct_decoder']=[a.diag.quality(l,pp[a.drive(s,v).argmax(1)],classes) for s in (w,t)]
+ r['neuron_selectivity']=[]
+ for j in range(30):
+  own=avg(neuron[pos==j//10,j]); off=avg(neuron[pos!=j//10,j])
+  r['neuron_selectivity'].append((own-off)/(own+off) if own+off else None)
+ centers=np.stack([x[y==k].mean(0) for k in classes])
+ r['prototype_cosine']=[cosine(s.reshape(3,10,-1).mean(1),centers).tolist() for s in (w,t)]
+ r['prototype_cosine_margin']=[avg(np.diag(m)-(np.sum(m,axis=1)-np.diag(m))/2) for m in r['prototype_cosine']]
+ r['weight_history']=dict(sums=[w.sum(1).tolist()]+[h['sums'] for h in record['history']],
+ zeros=[(w==0).sum(1).tolist()]+[h['zero'] for h in record['history']],
+ capped=[(w==.05).sum(1).tolist()]+[h['saturated'] for h in record['history']])
+ r['plasticity']={k:[sum(sum(s for j,s in enumerate(h[k]) if (j//10==classes.index(z['truth']))==own)
+     for h,z in zip(record['history'],record['train'],strict=True)) for own in (True,False)]
+     for k in ('increased','decreased')}
+ r['plasticity']['mean_pre_norm_delta']=[avg([avg([a1-a0 for j,(a1,a0) in enumerate(zip(h['before_norm'],r['weight_history']['sums'][i])) if (j//10==classes.index(z['truth']))==own])/plan['dimension']
+     for i,(h,z) in enumerate(zip(record['history'],record['train'],strict=True))]) for own in (True,False)]
+ r['timing']={s:record[s+'_seconds']/len(record[s]) for s in a.PARTS}
+ norm=[z for h in record['history'] for z in h.get('normalization',[])]
+ if r['mode']=='C':
+  all_norm.extend(norm); r['normalization']=norm_stats(norm)
+  r['normalization']['scales']=[z['scale'] for z in norm if z['scale'] is not None]
+  r['normalization']['delta_group']=[avg([avg([h['sums'][j]-h['before_norm'][j] for j in range(30)
+       if (j//10==classes.index(z['truth']))==own]) for h,z in zip(record['history'],record['train'])]) for own in (True,False)]
+d['normalization']=norm_stats(all_norm)
+assert len(all_norm)==10800
+d['extended']={}
+for k,get in {'strict_accuracy':lambda r:r['strict_accuracy'], 'neuron_cv_f1':lambda r:r['cv_neuron']['macro_f1'],
+ 'group_cv_f1':lambda r:r['cv_group']['macro_f1'],'direct_initial_f1':lambda r:r['direct_decoder'][0]['macro_f1'],
+ 'direct_final_f1':lambda r:r['direct_decoder'][1]['macro_f1'],'cos_initial':lambda r:r['prototype_cosine_margin'][0],
+ 'cos_final':lambda r:r['prototype_cosine_margin'][1],'train_s':lambda r:r['timing']['train'],
+ 'test_s':lambda r:r['timing']['test']}.items():
+ d['extended'][k]={mode:a.stats([get(r) for r in d['rows'] if r['mode']==mode]) for mode in 'ABC'}
+from svhn_data import load_split
+from hog_plan import encode
+images,_=load_split('train')
+ix=[i for b in feat['blocks'] for part,n in [('train',120),('validation',300)] for i in b[part]['indices'][:n]]
+rgb=images[ix]
+del images
+d['feature_seconds']={}
+for mode in 'AB':
+ t0=time.perf_counter()
+ rates=encode(rgb,mode)
+ d['feature_seconds'][mode]=time.perf_counter()-t0
+assert 'brian2' not in sys.modules
+out=a.RESULTS/'analysis.json'
+a.atomic_json(out,a.signed(d))
+print(d['extended']);print(d['normalization']);print(d['feature_seconds'])
+for r in d['rows']:print(r['id'],r['min_recall'],r['plasticity'],r['weights_after']['gap'])
